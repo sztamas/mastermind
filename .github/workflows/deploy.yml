@@ -111,13 +111,25 @@ jobs:
           aws-region: eu-central-1
           mask-aws-account-id: true
 
-      # No file has a content hash in its name, so every file must be checked again on
-      # every visit (max-age=0), as the site's pages are. CloudFront may keep them for a
-      # day (s-maxage); each deploy invalidates them anyway.
-      - name: Upload to S3
+      # Caching, as for the site's own files. Vite puts a content hash in the names of
+      # the files under assets/, so they never change: browsers may keep them for a
+      # year. They go up first, so the new index.html never points at a file that isn't
+      # there yet, and are never deleted, so a page still cached somewhere keeps its
+      # script. Everything else (index.html, css/, img/) must be checked again on every
+      # visit (max-age=0). CloudFront may keep it for a day (s-maxage); each deploy
+      # invalidates it anyway.
+      - name: Upload hashed files to S3
+        if: env.DEPLOY == 'true'
+        run: >-
+          aws s3 sync build/ "s3://${S3_BUCKET}/${PREFIX}/" --no-progress
+          --exclude '*' --include 'assets/*'
+          --cache-control 'public, max-age=31536000, immutable'
+
+      - name: Upload everything else to S3
         if: env.DEPLOY == 'true'
         run: >-
           aws s3 sync build/ "s3://${S3_BUCKET}/${PREFIX}/" --no-progress --delete
+          --exclude 'assets/*'
           --cache-control 'public, max-age=0, must-revalidate, s-maxage=86400'
 
       - name: Invalidate CloudFront
