@@ -30,3 +30,6 @@ build/Release
 # https://www.npmjs.org/doc/misc/npm-faq.html#should-i-check-my-node_modules-folder-into-git
 node_modules
 
+# Built by webpack (npm run deploy), locally and in CI; the rest of dist/ is source.
+/dist/bundle.js
+

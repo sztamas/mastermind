@@ -1,7 +1,10 @@
-# Deploys the app to tamas-szabo.com/demos/mastermind/, in S3 behind CloudFront.
+# Builds and tests the app on every branch, and deploys it to
+# tamas-szabo.com/demos/mastermind/, in S3 behind CloudFront, from two of them:
 #
 #   next_release -> UAT  (uat.tamas-szabo.com)
 #   master       -> prod (tamas-szabo.com)
+#
+# Any other branch (an upgrade in progress, say) is only built and tested.
 #
 # AWS access is through GitHub OIDC: no keys. The roles, buckets and distributions are in
 # codazo-foundations (accounts/uat, accounts/prod); each role trusts only its own branch
@@ -10,18 +13,18 @@
 # Variables), not GitHub environments: a job with an environment gets a different OIDC
 # subject, which the roles would refuse.
 
-name: Deploy
+name: Build and deploy
 
 on:
   push:
-    branches: [next_release, master]
+    branches: ['**']
   workflow_dispatch:
 
 permissions:
   contents: read
   id-token: write # for the OIDC token that's traded for AWS credentials
 
-# One deploy per branch at a time; a newer push waits rather than racing an older one.
+# One run per branch at a time; a newer push waits rather than racing an older one.
 concurrency:
   group: deploy-${{ github.ref_name }}
   cancel-in-progress: false
@@ -31,10 +34,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
-    # master deploys prod; every other branch that triggers this (next_release) deploys
-    # UAT. The variables are picked by name (PROD_... or UAT_...), so a missing PROD_ value
-    # is empty, never the UAT one; the first step stops the run if any is empty.
+    # master deploys prod, next_release deploys UAT, and no other branch deploys. The
+    # variables are picked by name (PROD_... or UAT_...), so a missing PROD_ value is
+    # empty, never the UAT one; the deploy steps stop the run if any is empty.
     env:
+      DEPLOY: ${{ github.ref_name == 'master' || github.ref_name == 'next_release' }}
       TARGET: ${{ github.ref_name == 'master' && 'PROD' || 'UAT' }}
       AWS_ROLE_ARN: ${{ vars[format('{0}_AWS_ROLE_ARN', github.ref_name == 'master' && 'PROD' || 'UAT')] }}
       S3_BUCKET: ${{ vars[format('{0}_S3_BUCKET', github.ref_name == 'master' && 'PROD' || 'UAT')] }}
@@ -43,6 +47,7 @@ jobs:
 
     steps:
       - name: Check the deploy settings
+        if: env.DEPLOY == 'true'
         run: |
           for name in AWS_ROLE_ARN S3_BUCKET CLOUDFRONT_DISTRIBUTION_ID; do
             if [ -z "${!name}" ]; then
@@ -57,10 +62,27 @@ jobs:
         with:
           persist-credentials: false
 
-      # Nothing to compile here: dist/ holds the app as webpack built it from src/
-      # (npm run deploy), committed. Only dist/ goes up.
+      # The Node version in .nvmrc, the same as locally with `nvm use`.
+      - name: Install Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      # Exactly the versions in package-lock.json. No install scripts: nothing here
+      # needs one, and they are code from hundreds of old packages.
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Test
+        run: npm test
+
+      # webpack builds src/ into dist/bundle.js; the rest of dist/ (index.html, css/,
+      # img/) is kept in the repo as it is.
       - name: Build
-        run: cp -R dist build
+        run: |
+          npm run deploy
+          cp -R dist build
 
       # Page view counting for the whole site lives in its /goatcounter.js (the
       # tamas-szabo.com repo); the app only needs the tag that loads it.
@@ -80,6 +102,7 @@ jobs:
           grep -F "$tag" "$page"
 
       - name: Get AWS credentials
+        if: env.DEPLOY == 'true'
         uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ env.AWS_ROLE_ARN }}
@@ -92,11 +115,13 @@ jobs:
       # every visit (max-age=0), as the site's pages are. CloudFront may keep them for a
       # day (s-maxage); each deploy invalidates them anyway.
       - name: Upload to S3
+        if: env.DEPLOY == 'true'
         run: >-
           aws s3 sync build/ "s3://${S3_BUCKET}/${PREFIX}/" --no-progress --delete
           --cache-control 'public, max-age=0, must-revalidate, s-maxage=86400'
 
       - name: Invalidate CloudFront
+        if: env.DEPLOY == 'true'
         run: |
           id="$(aws cloudfront create-invalidation \
             --distribution-id "$CLOUDFRONT_DISTRIBUTION_ID" \
