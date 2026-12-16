@@ -70,18 +70,18 @@ jobs:
           cache: npm
 
       # Exactly the versions in package-lock.json. No install scripts: nothing here
-      # needs one, and they are code from hundreds of old packages.
+      # needs one, and they are code from many third-party packages.
       - name: Install dependencies
         run: npm ci --ignore-scripts
 
       - name: Test
         run: npm test
 
-      # webpack builds src/ into dist/bundle.js; the rest of dist/ (index.html, css/,
-      # img/) is kept in the repo as it is.
+      # Vite builds index.html and src/ into dist/, with public/ (css/, img/) copied in
+      # as it is.
       - name: Build
         run: |
-          npm run deploy
+          npm run build
           cp -R dist build
 
       # Page view counting for the whole site lives in its /goatcounter.js (the
