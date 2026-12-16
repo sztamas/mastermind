@@ -1,0 +1,106 @@
+# Deploys the app to tamas-szabo.com/demos/mastermind/, in S3 behind CloudFront.
+#
+#   next_release -> UAT  (uat.tamas-szabo.com)
+#   master       -> prod (tamas-szabo.com)
+#
+# AWS access is through GitHub OIDC: no keys. The roles, buckets and distributions are in
+# codazo-foundations (accounts/uat, accounts/prod); each role trusts only its own branch
+# of this repo and may write only under demos/mastermind/. Per-environment values are
+# repository variables, UAT_* and PROD_* (Settings > Secrets and variables > Actions >
+# Variables), not GitHub environments: a job with an environment gets a different OIDC
+# subject, which the roles would refuse.
+
+name: Deploy
+
+on:
+  push:
+    branches: [next_release, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write # for the OIDC token that's traded for AWS credentials
+
+# One deploy per branch at a time; a newer push waits rather than racing an older one.
+concurrency:
+  group: deploy-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    # master deploys prod; every other branch that triggers this (next_release) deploys
+    # UAT. The variables are picked by name (PROD_... or UAT_...), so a missing PROD_ value
+    # is empty, never the UAT one; the first step stops the run if any is empty.
+    env:
+      TARGET: ${{ github.ref_name == 'master' && 'PROD' || 'UAT' }}
+      AWS_ROLE_ARN: ${{ vars[format('{0}_AWS_ROLE_ARN', github.ref_name == 'master' && 'PROD' || 'UAT')] }}
+      S3_BUCKET: ${{ vars[format('{0}_S3_BUCKET', github.ref_name == 'master' && 'PROD' || 'UAT')] }}
+      CLOUDFRONT_DISTRIBUTION_ID: ${{ vars[format('{0}_CLOUDFRONT_DISTRIBUTION_ID', github.ref_name == 'master' && 'PROD' || 'UAT')] }}
+      PREFIX: demos/mastermind
+
+    steps:
+      - name: Check the deploy settings
+        run: |
+          for name in AWS_ROLE_ARN S3_BUCKET CLOUDFRONT_DISTRIBUTION_ID; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Repository variable ${TARGET}_${name} is not set."
+              exit 1
+            fi
+          done
+          echo "Deploying ${GITHUB_REF_NAME} to ${TARGET}: s3://${S3_BUCKET}/${PREFIX}/, distribution ${CLOUDFRONT_DISTRIBUTION_ID}"
+
+      - name: Check out the app
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Nothing to compile here: dist/ holds the app as webpack built it from src/
+      # (npm run deploy), committed. Only dist/ goes up.
+      - name: Build
+        run: cp -R dist build
+
+      # Page view counting for the whole site lives in its /goatcounter.js (the
+      # tamas-szabo.com repo); the app only needs the tag that loads it.
+      - name: Add page view counting
+        run: |
+          page=build/index.html
+          tag='<script src="/goatcounter.js" defer></script>'
+          if grep -qi goatcounter "$page"; then
+            echo "::error file=${page}::already mentions goatcounter"
+            exit 1
+          fi
+          if [ "$(grep -oi '</head>' "$page" | wc -l)" -ne 1 ]; then
+            echo "::error file=${page}::expected exactly one </head>"
+            exit 1
+          fi
+          sed -i "s|</head>|${tag}</head>|I" "$page"
+          grep -F "$tag" "$page"
+
+      - name: Get AWS credentials
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          role-session-name: mastermind-${{ github.run_id }}
+          role-duration-seconds: 900
+          aws-region: eu-central-1
+          mask-aws-account-id: true
+
+      # No file has a content hash in its name, so every file must be checked again on
+      # every visit (max-age=0), as the site's pages are. CloudFront may keep them for a
+      # day (s-maxage); each deploy invalidates them anyway.
+      - name: Upload to S3
+        run: >-
+          aws s3 sync build/ "s3://${S3_BUCKET}/${PREFIX}/" --no-progress --delete
+          --cache-control 'public, max-age=0, must-revalidate, s-maxage=86400'
+
+      - name: Invalidate CloudFront
+        run: |
+          id="$(aws cloudfront create-invalidation \
+            --distribution-id "$CLOUDFRONT_DISTRIBUTION_ID" \
+            --paths "/${PREFIX}/*" \
+            --query Invalidation.Id --output text)"
+          aws cloudfront wait invalidation-completed \
+            --distribution-id "$CLOUDFRONT_DISTRIBUTION_ID" --id "$id"
