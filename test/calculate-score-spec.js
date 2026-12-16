@@ -1,7 +1,7 @@
 import {expect} from 'chai'
 import {fromJS} from 'immutable'
 
-import {calculateScore} from '../src/reducer'
+import {calculateScore} from '../src/game'
 
 describe('calculate score', () => {
   let secret = fromJS([1, 1, 2, 3])
